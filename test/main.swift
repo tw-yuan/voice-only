@@ -44,10 +44,11 @@ func treble(_ x: ArraySlice<Float>) -> Float {
     return decibels(zip(x[delay...], edge).map { $0 - $1 }[...])
 }
 
-let second = Take.rate, delay = 2 * block + LowPass.taps.count - 1
+let second = Take.rate, delay = 3 * block + LowPass.taps.count - 1
 let canceller = try Canceller(masked: "models/localvqe-v1.4-aec-200K-f32.gguf", linear: "models/localvqe-v1.4-aec-2.7K-f32.gguf")
 let mic = try load("mic48"), ref = try load("ref48"), voice = try load("voice48")
 let musicOnly = 3 * second..<8 * second
+canceller.waitsForResult = true
 
 // 電腦沒有聲音時，輸出必須等於延遲後的麥克風，包含高頻與房間感
 let silence = [Float](repeating: 0, count: voice.count), room = voice.map { $0 + Float.random(in: -0.001...0.001) }
@@ -91,8 +92,32 @@ for slider in [0, AppModel.defaultStrength, 1] {
 }
 canceller.mode = .raw
 let raw = run(canceller, mic[..<second], ref[..<second])
-let rawChange = decibels(raw[(second / 2)...]) - decibels(mic[(second / 2)..<second])
+let rawChange = decibels(raw[(second / 2 + 2 * block)...]) - decibels(mic[(second / 2)..<second])
 expect(abs(rawChange) < 1, "原音直送改變了音量：\(rawChange) dB")
+// 只留本人：記住 near 的聲音，留下他、去掉 other。音色相近的兩個人分不開，是模型本身的限制
+let clock = ContinuousClock()
+var learned: OpaquePointer?
+let learning = clock.measure {
+    learned = learnVoice(from: URL(fileURLWithPath: "test/data/near.wav"), step: "models/isolator/step.onnx", enroll: "models/isolator/enroll.onnx")
+}
+expect(learned != nil, "沒有學會聲音")
+canceller.use(learned)
+canceller.isolates = true
+canceller.mode = .clean
+let other = try load("other48"), isolationDelay = delay + Canceller.isolationDelay * 3
+let quiet = [Float](repeating: 0, count: max(voice.count, other.count))
+let onlyOther = run(canceller, other[...], quiet[..<other.count])
+let listening = (2 * second)..<(12 * second)
+let otherChange = decibels(onlyOther[listening]) - decibels(other[listening])
+var kept = [Float]()
+let took = clock.measure { kept = run(canceller, voice[...], quiet[..<voice.count]) }
+let talk = (8 * second)..<(16 * second), late = (talk.lowerBound + isolationDelay)..<(talk.upperBound + isolationDelay)
+let voiceChange = decibels(kept[late]) - decibels(voice[talk]), trebleChange = treble(kept[late]) - treble(voice[talk])
+print(String(format: "只留本人：別人 %.1f dB，本人 %.1f dB（高頻 %.1f dB）", otherChange, voiceChange, trebleChange))
+print("學習 \(learning)，每 16 ms 的聲音處理 \(took / (voice.count / block))")
+expect(otherChange < -20, "沒有去掉別人的聲音")
+expect(abs(voiceChange) < 1.5, "本人的聲音被改變了")
+canceller.isolates = false
 canceller.mode = .silent
 expect(run(canceller, mic[..<second], ref[..<second]).suffix(4800).allSatisfy { $0 == 0 }, "靜音時還有聲音")
 canceller.mode = .clean
@@ -132,10 +157,11 @@ MainActor.assumeIsolated {
     model.pose(.failed("這支麥克風不支援 48 kHz"), canceller: nil)
     shoot("setup-failed", MainWindow(model: model))
     model.setupDone = true
-    model.pose(.running, canceller: canceller, hearing: true, discord: true)
+    model.pose(.running, canceller: canceller, hearing: true, discord: true, person: .known)
     shoot("live", MainWindow(model: model))
     shoot("live-dark", dark: true, MainWindow(model: model))
     shoot("panel", Panel(model: model) {})
+    model.pose(.running, canceller: canceller)
     model.enabled = false
     shoot("panel-off", dark: true, Panel(model: model) {})
     model.enabled = true
@@ -144,9 +170,9 @@ MainActor.assumeIsolated {
     shoot("listen-recording", dark: true, MainWindow(model: model))
     model.pose(.running, canceller: canceller)
     shoot("listen", MainWindow(model: model))
-    model.pose(.running, canceller: canceller, take: true, playing: .after)
+    model.pose(.running, canceller: canceller, take: true, playing: .after, person: .known)
     shoot("listen-ready", MainWindow(model: model))
-    model.pose(.running, canceller: canceller, samples: [.voice])
+    model.pose(.running, canceller: canceller, samples: [.voice], person: .known)
     model.tab = .voice
     shoot("voice", MainWindow(model: model))
     model.pose(.running, canceller: canceller, samples: [.voice], recordingSample: .voice)

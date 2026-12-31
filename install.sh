@@ -8,6 +8,6 @@ pkill -f "只留人聲.app/Contents/MacOS/voice-only" || true
 while pgrep -qf "只留人聲.app/Contents/MacOS/voice-only"; do sleep 0.2; done
 rm -rf /Applications/只留人聲.app
 mv build/next.app /Applications/只留人聲.app
-tccutil reset Microphone local.voice-only
-tccutil reset AudioCapture local.voice-only
+tccutil reset Microphone local.voice-only || true   # 從沒允許過時會失敗
+tccutil reset AudioCapture local.voice-only || true   # 從沒允許過時會失敗
 open /Applications/只留人聲.app

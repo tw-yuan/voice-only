@@ -1,4 +1,5 @@
 import Accelerate
+import Foundation
 
 let hop = 256            // 模型每次吃 16 kHz 的 256 個取樣（16 ms）
 let block = hop * 3      // 換算成裝置的 48 kHz
@@ -62,7 +63,22 @@ final class FullBand {
     }
 }
 
-/// 最近幾秒的音量，音訊執行緒寫、畫面讀。
+/// 固定延遲，用來對齊兩路聲音。
+final class Delay {
+    private var line: [Float]
+    private var position = 0
+
+    init(_ count: Int) { line = [Float](repeating: 0, count: count) }
+
+    func run(_ input: [Float], into output: inout [Float]) {
+        for i in input.indices {
+            (output[i], line[position]) = (line[position], input[i])
+            position = (position + 1) % line.count
+        }
+    }
+}
+
+/// 最近幾秒的音量，處理執行緒寫、畫面讀。
 final class Levels {
     static let capacity = 1024
     private let mic = UnsafeMutablePointer<Float>.allocate(capacity: capacity)
@@ -95,31 +111,44 @@ final class Take {
     let mic = UnsafeMutablePointer<Float>.allocate(capacity: length)
     let masked = UnsafeMutablePointer<Float>.allocate(capacity: length)
     let linear = UnsafeMutablePointer<Float>.allocate(capacity: length)
+    /// 只留本人的版本；還沒學過聲音時和消除後相同。
+    let isolated = UnsafeMutablePointer<Float>.allocate(capacity: length)
     private(set) var position = length
 
-    deinit { mic.deallocate(); masked.deallocate(); linear.deallocate() }
+    deinit { mic.deallocate(); masked.deallocate(); linear.deallocate(); isolated.deallocate() }
 
     var isRecording: Bool { position < Self.length }
     var progress: Double { Double(position) / Double(Self.length) }
     func start() { position = 0 }
     func cancel() { position = Self.length }
 
-    func add(mic: [Float], masked: [Float], linear: [Float]) {
+    func add(mic: [Float], masked: [Float], linear: [Float], isolated: [Float]) {
         let position = position
         guard position < Self.length else { return }
         (self.mic + position).update(from: mic, count: block)
         (self.masked + position).update(from: masked, count: block)
         (self.linear + position).update(from: linear, count: block)
+        (self.isolated + position).update(from: isolated, count: block)
         self.position = position + block
     }
 }
 
+/// 音訊執行緒每 16 ms 交出一段、拿回上一段的結果，模型都在另一條執行緒上跑。
+/// App 執行期間只有一個，不會釋放。
 final class Canceller {
     enum Mode { case clean, raw, silent }
 
+    // 音訊執行緒專用
+    private var micIn = [Float](repeating: 0, count: block), refIn = [Float](repeating: 0, count: block)
+    private var outNow = [Float](repeating: 0, count: block)
+    private var position = 0
+
+    // 以下由拿到 idle 的人使用
+    private let idle = DispatchSemaphore(value: 1), ready = DispatchSemaphore(value: 0)
     private let maskedModel: localvqe_ctx_t, linearModel: localvqe_ctx_t
+    private var isolator: OpaquePointer?
     private let micDown = LowPass(step: 3), refDown = LowPass(step: 3), micUp = LowPass(step: 1)
-    private let maskedBand = FullBand(), linearBand = FullBand()
+    private let maskedBand = FullBand(), linearBand = FullBand(), isolatedBand = FullBand()
     private var mic48 = [Float](repeating: 0, count: block), ref48 = [Float](repeating: 0, count: block)
     private var stuffed = [Float](repeating: 0, count: block), out48 = [Float](repeating: 0, count: block)
     private var mic = [Float](repeating: 0, count: hop), ref = [Float](repeating: 0, count: hop)
@@ -133,53 +162,122 @@ final class Canceller {
     private let filterDelay = LowPass.taps.count - 1
     private var micTail = [Float](repeating: 0, count: LowPass.taps.count - 1)
     private var masked48 = [Float](repeating: 0, count: block), linear48 = [Float](repeating: 0, count: block)
-    private var position = 0, divergedHops = 0
+    private var divergedHops = 0
     private var blend: Float = 0
+
+    // 只留本人：模型每次吃 160 個取樣，加上它自己的一個 hop，總共晚 320 個
+    static let isolationDelay = 2 * Int(ISOLATOR_HOP)
+    private let micDelay = Delay(isolationDelay), highDelay = Delay(isolationDelay * 3)
+    private var clean = [Float](repeating: 0, count: hop), voice = [Float](repeating: 0, count: hop)
+    private var lateMic = [Float](repeating: 0, count: hop), lateHigh = [Float](repeating: 0, count: block)
+    private var isolated48 = [Float](repeating: 0, count: block)
+    private var isolatorIn = [Float](repeating: 0, count: Int(ISOLATOR_HOP)), isolatorOut = [Float](repeating: 0, count: Int(ISOLATOR_HOP))
+    private var isolatorPosition = 0
+    private var wasIsolating = false
 
     let levels = Levels()
     let take = Take()
     let sampler = SampleRecorder()
     var mode = Mode.clean
+    /// 只留本人的聲音；要先 learn。
+    var isolates = false
     /// mask 的比例：0 只做相減，1 完整套用。
     var strength: Float = 0
     /// 上次讀取後，電腦聲音的最大值。
     var refPeak: Float = 0
+    /// 來不及處理而送出靜音的段數。
+    private(set) var lateBlocks = 0
+    /// 測試時不即時播放，要等每一段算完。
+    var waitsForResult = false
 
     init(masked: String, linear: String) throws {
         func load(_ path: String) -> localvqe_ctx_t {
             let options = localvqe_options_new()
             defer { localvqe_options_free(options) }
             localvqe_options_set_model_path(options, path)
-            localvqe_options_set_threads(options, 1)   // 直接在音訊執行緒上跑，不另開執行緒
+            localvqe_options_set_threads(options, 1)   // 模型很小，不另開執行緒
             return localvqe_new_with_options(options)
         }
         maskedModel = load(masked)
         linearModel = load(linear)
         if maskedModel == 0 || linearModel == 0 { throw Problem("載入模型失敗") }
+        let thread = Thread { [self] in
+            Self.becomeRealtime()
+            while true {
+                ready.wait()
+                process()
+                idle.signal()
+            }
+        }
+        thread.name = "處理聲音"
+        thread.start()
     }
 
-    deinit { localvqe_free(maskedModel); localvqe_free(linearModel) }
+    /// 告訴系統這條執行緒每 16 ms 要在期限內做完，忙碌時才不會被插隊。
+    private static func becomeRealtime() {
+        var base = mach_timebase_info_data_t()
+        mach_timebase_info(&base)
+        let millisecond = UInt32(1_000_000 * UInt64(base.denom) / UInt64(base.numer))
+        var policy = thread_time_constraint_policy_data_t(period: 16 * millisecond, computation: 8 * millisecond,
+                                                          constraint: 15 * millisecond, preemptible: 1)
+        let count = MemoryLayout<thread_time_constraint_policy_data_t>.size / MemoryLayout<integer_t>.size
+        _ = withUnsafeMutablePointer(to: &policy) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: count) {
+                thread_policy_set(pthread_mach_thread_np(pthread_self()), thread_policy_flavor_t(THREAD_TIME_CONSTRAINT_POLICY),
+                                  $0, mach_msg_type_number_t(count))
+            }
+        }
+    }
 
-    /// 重新學習喇叭到麥克風的路徑。只能在音訊停止時，或由音訊執行緒自己呼叫。
+    // MARK: 主執行緒
+
+    /// 換裝置後重新學習喇叭到麥克風的路徑。
     func reset() {
-        localvqe_reset(maskedModel)
-        localvqe_reset(linearModel)
-        divergedHops = 0
-        for i in 0..<hop { linear[i] = 0 }
+        idle.wait()
+        relearn()
+        wasIsolating = false
+        idle.signal()
     }
 
-    /// 逐取樣寫入這一段、讀出上一段，所以裝置每次給多少取樣都可以，固定延遲 16 ms。
+    /// 換成已經學會本人聲音的模型；nil 代表沒有。
+    func use(_ learned: OpaquePointer?) {
+        idle.wait()
+        let old = isolator
+        isolator = learned
+        wasIsolating = false
+        idle.signal()
+        if let old { isolator_free(old) }
+    }
+
+    // MARK: 音訊執行緒
+
+    /// 逐取樣寫入這一段、讀出上一段，所以裝置每次給多少取樣都可以。
     @inline(__always)
     func exchange(mic: Float, ref: Float) -> Float {
-        mic48[position] = mic
-        ref48[position] = ref
-        let result = out48[position]
+        micIn[position] = mic
+        refIn[position] = ref
+        let result = outNow[position]
         position += 1
-        if position == block { position = 0; process() }
+        if position == block { position = 0; handOver() }
         return result
     }
 
-    // shortcut: 模型在即時音訊執行緒上跑，換成單次超過約 10 ms 的模型時要改用獨立執行緒
+    private func handOver() {
+        guard idle.wait(timeout: waitsForResult ? .distantFuture : .now()) == .success else {
+            for i in 0..<block { outNow[i] = 0 }
+            lateBlocks += 1
+            return
+        }
+        for i in 0..<block {
+            outNow[i] = out48[i]
+            mic48[i] = micIn[i]
+            ref48[i] = refIn[i]
+        }
+        ready.signal()
+    }
+
+    // MARK: 處理執行緒
+
     private func process() {
         for i in 0..<hop { alignedMic[i] = mic[i] }
         for i in 0..<block { alignedHigh[i] = high[i] }
@@ -196,26 +294,56 @@ final class Canceller {
         let isDiverging = keepBelowMic(&alignedLinear)
         keepBelowMic(&masked)
         divergedHops = isDiverging ? divergedHops + 1 : 0
-        if divergedHops >= 6 { reset() }   // 約 0.1 秒都沒好轉，重新學習比等它收斂快
+        if divergedHops >= 6 { relearn() }   // 約 0.1 秒都沒好轉，重新學習比等它收斂快
         splitHigh()
         maskedBand.run(masked, mic: alignedMic, high: alignedHigh, into: &masked48)
         linearBand.run(alignedLinear, mic: alignedMic, high: alignedHigh, into: &linear48)
-        take.add(mic: mic48, masked: masked48, linear: linear48)
-        sampler.add(mic: mic48, ref: ref48)
 
-        let target = strength
+        let mode = mode, isRecording = take.isRecording, target = strength
         for i in 0..<block {
             let amount = blend + (target - blend) * Float(i) / Float(block)
-            out48[i] = linear48[i] + (masked48[i] - linear48[i]) * amount
+            out48[i] = mode == .raw ? mic48[i] : linear48[i] + (masked48[i] - linear48[i]) * amount
         }
+        let isIsolating = isolator != nil && (isolates || isRecording)
+        if isIsolating {
+            for i in 0..<hop {
+                let amount = blend + (target - blend) * Float(i) / Float(hop)
+                clean[i] = mode == .raw ? alignedMic[i] : alignedLinear[i] + (masked[i] - alignedLinear[i]) * amount
+            }
+            isolate()
+        }
+        wasIsolating = isIsolating
         blend = target
-        switch mode {
-        case .clean: break
-        case .raw: for i in 0..<block { out48[i] = mic48[i] }
-        case .silent: for i in 0..<block { out48[i] = 0 }
-        }
+        if isRecording { take.add(mic: mic48, masked: masked48, linear: linear48, isolated: isIsolating ? isolated48 : out48) }
+        sampler.add(mic: mic48, ref: ref48)
+
+        if isIsolating && isolates { for i in 0..<block { out48[i] = isolated48[i] } }
+        if mode == .silent { for i in 0..<block { out48[i] = 0 } }
         refPeak = max(refPeak, vDSP.maximumMagnitude(ref))
         levels.push(mic: vDSP.rootMeanSquare(mic48), sent: vDSP.rootMeanSquare(out48))
+    }
+
+    private func isolate() {
+        if !wasIsolating { isolator_rewind(isolator) }
+        for i in 0..<hop {
+            isolatorIn[isolatorPosition] = clean[i]
+            voice[i] = isolatorOut[isolatorPosition]
+            isolatorPosition += 1
+            if isolatorPosition == Int(ISOLATOR_HOP) {
+                isolatorPosition = 0
+                isolator_step(isolator, isolatorIn, &isolatorOut)
+            }
+        }
+        micDelay.run(alignedMic, into: &lateMic)
+        highDelay.run(alignedHigh, into: &lateHigh)
+        isolatedBand.run(voice, mic: lateMic, high: lateHigh, into: &isolated48)
+    }
+
+    private func relearn() {
+        localvqe_reset(maskedModel)
+        localvqe_reset(linearModel)
+        divergedHops = 0
+        for i in 0..<hop { linear[i] = 0 }
     }
 
     /// 消除只會讓聲音變小。反而比麥克風大聲，就是濾波器發散（LocalVQE issue #19），這一段改用原音。

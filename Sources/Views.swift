@@ -54,13 +54,14 @@ struct Wave: View {
 struct TakeWave: View {
     let take: Take
     let strength: Float
+    let isolated: Bool
 
     var body: some View {
         Bars { index, count in
             let length = Take.length / count, start = (count - 1 - index) * length
             var mic: Float = 0, sent: Float = 0
             for i in start..<start + length {
-                let voice = take.linear[i] + (take.masked[i] - take.linear[i]) * strength
+                let voice = isolated ? take.isolated[i] : take.linear[i] + (take.masked[i] - take.linear[i]) * strength
                 mic += take.mic[i] * take.mic[i]
                 sent += voice * voice
             }
@@ -93,6 +94,23 @@ struct Strength: View {
     }
 }
 
+/// 還沒錄過聲音時，改成帶去錄樣本。
+struct IsolateToggle: View {
+    @Bindable var model: AppModel
+    var font = Font.body
+
+    var body: some View {
+        HStack {
+            Text("只留我的聲音").font(font).frame(maxWidth: .infinity, alignment: .leading)
+            switch model.person {
+            case .known: Toggle("只留我的聲音", isOn: $model.isolates).toggleStyle(.switch).labelsHidden()
+            case .learning: ProgressView().controlSize(.small).accessibilityLabel("正在記住你的聲音")
+            case .unknown, .failed: Button("錄聲音樣本") { model.tab = .voice }
+            }
+        }
+    }
+}
+
 struct MicrophonePicker: View {
     @Bindable var model: AppModel
 
@@ -117,11 +135,12 @@ struct Panel: View {
                 .padding(16)
                 .background(Color.stage)
             VStack(alignment: .leading, spacing: 16) {
-                Toggle(isOn: $model.enabled) { Text(model.headline).font(.headline).frame(maxWidth: .infinity, alignment: .leading) }
+                Text(model.headline).font(.headline)
+                Toggle(isOn: $model.enabled) { Text("去除喇叭聲").frame(maxWidth: .infinity, alignment: .leading) }
                     .toggleStyle(.switch)
-                    .accessibilityLabel("去除喇叭聲")
                     .disabled(!model.isRunning)
                 Strength(model: model).disabled(!model.enabled)
+                if model.person == .known { IsolateToggle(model: model) }
                 HStack {
                     Button(model.isRunning ? "打開視窗" : "檢查設定", action: openWindow)
                     Spacer()
@@ -180,6 +199,7 @@ struct Live: View {
                     .toggleStyle(.switch)
                     .controlSize(.large)
                 Strength(model: model).disabled(!model.enabled)
+                IsolateToggle(model: model, font: .title3.weight(.semibold)).controlSize(.large)
                 MicrophonePicker(model: model)
             }
             .padding(24)
@@ -192,7 +212,7 @@ struct Voice: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Stage(title: model.recordingSample?.name ?? "讓它認得你") {
+            Stage(title: model.recordingSample?.name ?? model.personHeadline) {
                 if let sample = model.recordingSample {
                     Text(sample.prompt)
                         .font(.title3)
@@ -250,7 +270,8 @@ struct Listen: View {
         VStack(spacing: 0) {
             Stage(title: model.hasTake ? "消除前後" : model.isRecording ? "錄音中" : "邊放音樂邊說話") {
                 if model.hasTake, let take = model.canceller?.take {
-                    TakeWave(take: take, strength: AppModel.maskAmount(model.strength))
+                    TakeWave(take: take, strength: AppModel.maskAmount(model.strength),
+                             isolated: model.isolates && model.person == .known)
                 } else {
                     Wave(model: model)
                 }
@@ -261,8 +282,11 @@ struct Listen: View {
                         version("消除前", .before)
                         version("消除後", .after)
                     }
-                    Strength(model: model)
-                    Button("重錄", action: model.record)
+                    if model.person == .known { IsolateToggle(model: model) }
+                    HStack(spacing: 20) {
+                        Strength(model: model).disabled(model.isolates && model.person == .known)
+                        Button("重錄", action: model.record)
+                    }
                 } else if model.isRecording {
                     TimelineView(.periodic(from: .now, by: 0.1)) { _ in
                         ProgressView(value: model.canceller?.take.progress ?? 0).tint(.removed)

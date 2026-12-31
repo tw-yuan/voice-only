@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 
 /// 用來認得使用者聲音的樣本，以及測試效果用的干擾聲。存在這台 Mac 的 Application Support。
@@ -73,4 +74,26 @@ final class SampleRecorder {
             try AVAudioFile(forWriting: url, settings: settings).write(from: buffer)
         }
     }
+}
+
+/// 讀取本人單獨說話的樣本，讓模型記住。約需兩秒，不要在主執行緒呼叫。
+func learnVoice(from file: URL, step: String, enroll: String) -> OpaquePointer? {
+    guard let audio = try? AVAudioFile(forReading: file),
+          let buffer = AVAudioPCMBuffer(pcmFormat: audio.processingFormat, frameCapacity: AVAudioFrameCount(audio.length)),
+          (try? audio.read(into: buffer)) != nil, let data = buffer.floatChannelData else { return nil }
+    let down = LowPass(step: 3)
+    var low = [Float](), part = [Float](repeating: 0, count: hop)
+    for start in stride(from: 0, to: Int(buffer.frameLength) - block + 1, by: block) {
+        down.run(Array(UnsafeBufferPointer(start: data[0] + start, count: block)), into: &part)
+        low += part
+    }
+    // 去掉停頓，最多取 10 秒
+    let frames = stride(from: 0, to: low.count - 319, by: 320).map { Array(low[$0..<$0 + 320]) }
+    let energies = frames.map { vDSP.meanSquare($0) }
+    guard !energies.isEmpty else { return nil }
+    let threshold = energies.sorted()[energies.count * 95 / 100] / 300   // 比最大聲的部分小 25 dB
+    let speech = Array(zip(frames, energies).filter { $1 > threshold }.flatMap(\.0).prefix(160_000))
+    guard speech.count >= 32_000, let isolator = isolator_new(step, enroll) else { return nil }
+    guard isolator_learn(isolator, speech, Int32(speech.count)) else { isolator_free(isolator); return nil }
+    return isolator
 }

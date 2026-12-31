@@ -4,7 +4,10 @@ Mac 外放音樂時用 Discord 講話，朋友只聽到你的聲音，不用戴�
 
 <img src="docs/live.png" width="420" alt="即時頁：橘色是被去掉的喇叭聲，白色是送給 Discord 的聲音"> <img src="docs/listen.png" width="420" alt="試聽頁：比較消除前後，並調整力道">
 
-它知道電腦正在播放什麼，所以能把那些聲音從麥克風裡扣掉，連歌聲和影片裡的人聲也可以。聲音只在你的 Mac 上處理。
+- **去除喇叭聲**：它知道電腦正在播放什麼，所以能把那些聲音從麥克風裡扣掉，連歌聲和影片裡的人聲也可以。
+- **只留我的聲音**：錄 20 秒讓它認得你，手機和旁人的聲音也會去掉。
+
+聲音只在你的 Mac 上處理。
 
 ## 安裝
 
@@ -39,7 +42,7 @@ App 要一直開著，關掉後 Discord 就收不到你的聲音。移除前，�
 | 自己的聲音悶或破碎 | 力道往「自然」 |
 | 沒放音樂時聲音也怪 | 確認 Discord 的降噪已關閉 |
 
-「試聽」可以錄 10 秒，邊聽邊調力道，錄音只放在記憶體。「我的聲音」目前只負責錄樣本，「只留本人聲音」的功能還在開發；樣本會存在這台 Mac 的 `~/Library/Application Support/local.voice-only/Samples`，可以在設定裡全部刪除。
+「試聽」可以錄 10 秒，邊聽邊調力道，錄音只放在記憶體。在「我的聲音」錄「我講話」之後，就能開啟「只留我的聲音」。另外兩段只用來測試效果，可以不錄。樣本會存在這台 Mac 的 `~/Library/Application Support/local.voice-only/Samples`，可以在設定裡全部刪除。
 
 ## 原理
 
@@ -55,14 +58,17 @@ App 要一直開著，關掉後 Discord 就收不到你的聲音。移除前，�
 
 電腦沒有播放聲音時，輸出和原本的麥克風幾乎相同，高音和房間感都會保留。
 
-這是 masking，不是生成，輸出的聲音都來自你的麥克風。模型是 [LocalVQE](https://github.com/localai-org/LocalVQE) v1.4-AEC，約 20 萬個參數。
+「只留我的聲音」會再用 [voice-isolator-cpu](https://huggingface.co/Scicom-intl/voice-isolator-cpu)（agent，2,200 萬個參數）比對你的聲音樣本，去掉其他人。每次啟動會先用樣本暖身，才不會把別人當成你。
+
+兩個模型都是 masking，不是生成，輸出的聲音都來自你的麥克風。去除喇叭聲用的是 [LocalVQE](https://github.com/localai-org/LocalVQE) v1.4-AEC，約 20 萬個參數。
 
 ## 限制
 
 - 只在 Apple M4、macOS 27.2 上執行過。
 - 消除效果只用測試音檔量過，實際結果會受喇叭、音量和房間影響。
 - 喇叭太大聲、完全蓋過人聲時，被蓋掉的部分救不回來。
-- 只能去掉這台 Mac 播放的聲音，手機或旁人的聲音不行。
+- 「只留我的聲音」在你和別人同時說話時仍會漏，音色很像的人也可能分不開。笑聲和喊叫沒有測過。
+- 開啟「只留我的聲音」會多約 20 毫秒延遲，房間感也會變少。
 - 重新編譯後，要再允許一次權限。
 
 ## 開發
@@ -73,4 +79,4 @@ App 要一直開著，關掉後 Discord 就收不到你的聲音。移除前，�
 
 ## 授權
 
-[MIT](LICENSE)。編譯時會下載 LocalVQE 與模型（Apache-2.0）和 ggml（MIT）。BlackHole 是另外安裝的軟體，不包含在內。
+[MIT](LICENSE)。編譯時會下載 LocalVQE、voice-isolator-cpu（Apache-2.0）、ggml 與 ONNX Runtime（MIT）。ONNX Runtime 固定用 1.28.0，因為 1.29 起的官方版會回傳使用情況。BlackHole 是另外安裝的軟體，不包含在內。

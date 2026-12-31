@@ -8,6 +8,7 @@ final class AppModel {
     enum Phase: Equatable { case starting, noPermission, noBlackHole, failed(String), running }
     enum SystemAudio { case unknown, testing, heard, blocked }
     enum Playing { case before, after }
+    enum Person { case unknown, learning, known, failed }
     struct Microphone: Identifiable, Hashable { let id, name: String }
 
     nonisolated static let defaultStrength = 0.4
@@ -18,6 +19,7 @@ final class AppModel {
     var tab = Tab.live
     var enabled: Bool { didSet { store.set(!enabled, forKey: "paused"); applyMode() } }
     var strength: Double { didSet { store.set(strength, forKey: "strength"); canceller?.strength = Self.maskAmount(strength) } }
+    var isolates: Bool { didSet { store.set(isolates, forKey: "isolates"); applyMode() } }
     /// 空字串代表跟隨系統預設。
     var microphone: String { didSet { store.set(microphone, forKey: "microphone"); if microphone != oldValue { start() } } }
     var setupDone: Bool { didSet { store.set(setupDone, forKey: "setupDone") } }
@@ -28,6 +30,7 @@ final class AppModel {
     private(set) var microphones: [Microphone] = []
     private(set) var phase = Phase.starting
     private(set) var systemAudio = SystemAudio.unknown
+    private(set) var person = Person.unknown
     private(set) var isHearingComputer = false
     private(set) var discordIsListening = false
     private(set) var isRecording = false
@@ -53,6 +56,7 @@ final class AppModel {
         self.store = store
         enabled = !store.bool(forKey: "paused")
         strength = store.object(forKey: "strength") as? Double ?? Self.defaultStrength
+        isolates = store.object(forKey: "isolates") as? Bool ?? true
         microphone = store.string(forKey: "microphone") ?? ""
         setupDone = store.bool(forKey: "setupDone")
     }
@@ -72,9 +76,19 @@ final class AppModel {
         case .noBlackHole: "找不到 BlackHole 2ch"
         case .failed(let reason): reason
         case .running:
-            if !enabled { "原音直送" }
+            if isolates && person == .known { "只留你的聲音" }
+            else if !enabled { "原音直送" }
             else if isHearingComputer { "正在去除喇叭聲" }
             else { systemAudio == .heard ? "電腦沒有播放聲音" : "還沒收到電腦聲音" }
+        }
+    }
+
+    var personHeadline: String {
+        switch person {
+        case .unknown: "讓它認得你"
+        case .learning: "正在記住你的聲音"
+        case .known: "已經認得你"
+        case .failed: "聲音太短或太小聲，請重錄"
         }
     }
 
@@ -115,6 +129,7 @@ final class AppModel {
             canceller = engine
             engine.reset()
             engine.strength = Self.maskAmount(strength)
+            if person == .unknown { learn() }
             applyMode()
             activeMicrophone = try wantedMicrophone()
             route = try Route(microphone: activeMicrophone, canceller: engine)
@@ -127,9 +142,15 @@ final class AppModel {
     /// 選定的麥克風；不在時退回系統預設。
     private func wantedMicrophone() throws -> String { HAL.device(microphone) != nil ? microphone : try HAL.defaultMicrophone() }
 
-    private static func model(_ name: String) -> String { Bundle.main.path(forResource: name, ofType: "gguf") ?? "" }
+    private static func model(_ name: String) -> String {
+        Bundle.main.path(forResource: name, ofType: "gguf") ?? Bundle.main.path(forResource: name, ofType: "onnx") ?? ""
+    }
 
-    private func applyMode() { canceller?.mode = playing != nil || playingSample != nil ? .silent : enabled ? .clean : .raw }
+    private func applyMode() {
+        canceller?.mode = playing != nil || playingSample != nil ? .silent : enabled ? .clean : .raw
+        canceller?.isolates = isolates
+        player?.isolated = isolates && person == .known
+    }
 
     /// 每秒檢查一次；音訊停住（睡眠喚醒、裝置變更）就重新啟動。
     private func tick() {
@@ -222,6 +243,7 @@ final class AppModel {
         do {
             try canceller?.sampler.save(sample)
             samples.insert(sample)
+            if sample == .voice { learn() }
         } catch {
             NSLog("儲存聲音樣本失敗：%@", error.localizedDescription)
         }
@@ -236,8 +258,25 @@ final class AppModel {
         applyMode()
     }
 
+    /// 在背景讓模型記住本人的聲音，完成前沿用原本的。
+    private func learn() {
+        guard Sample.voice.exists, let canceller else { return }
+        person = .learning
+        let step = Self.model("isolator"), enroll = Self.model("isolator-enroll")
+        Task {
+            let learned = await Task.detached(priority: .userInitiated) { learnVoice(from: Sample.voice.file, step: step, enroll: enroll).map(Learned.init) }.value
+            canceller.use(learned?.isolator)
+            person = learned == nil ? .failed : .known
+            applyMode()
+        }
+    }
+
+    private struct Learned: @unchecked Sendable { let isolator: OpaquePointer }
+
     func deleteSamples() {
         stopPlaying()
+        canceller?.use(nil)
+        person = .unknown
         try? FileManager.default.removeItem(at: Sample.folder)
         samples = Set(Sample.allCases.filter(\.exists))
     }
@@ -269,12 +308,13 @@ final class AppModel {
 
 /// 循環播放試聽錄音；力道直接讀目前的滑桿，所以能邊聽邊調。
 final class Player {
-    private final class Choice { var cleaned = true }
+    private final class Choice { var cleaned = true, isolated = false }
 
     private let choice = Choice()
     private let engine = AVAudioEngine()
     var isRunning: Bool { engine.isRunning }
     var cleaned: Bool { get { choice.cleaned } set { choice.cleaned = newValue } }
+    var isolated: Bool { get { choice.isolated } set { choice.isolated = newValue } }
 
     init(take: Take, canceller: Canceller) throws {
         var position = 0
@@ -284,7 +324,7 @@ final class Player {
             let amount = canceller.strength
             for i in 0..<Int(frames) {
                 let linear = take.linear[position], masked = take.masked[position]
-                data[i] = choice.cleaned ? linear + (masked - linear) * amount : take.mic[position]
+                data[i] = !choice.cleaned ? take.mic[position] : choice.isolated ? take.isolated[position] : linear + (masked - linear) * amount
                 position = (position + 1) % Take.length
             }
             return noErr
@@ -302,7 +342,8 @@ extension AppModel {
     /// 測試時產生指定狀態的畫面。
     func pose(_ phase: Phase, canceller: Canceller?, hearing: Bool = false, discord: Bool = false,
               recording: Bool = false, take: Bool = false, playing: Playing? = nil,
-              samples: Set<Sample> = [], recordingSample: Sample? = nil) {
+              samples: Set<Sample> = [], recordingSample: Sample? = nil, person: Person = .unknown) {
+        self.person = person
         self.samples = samples
         self.recordingSample = recordingSample
         self.phase = phase

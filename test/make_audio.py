@@ -49,3 +49,4 @@ echo *= np.sqrt(np.mean(speech[talk] ** 2) / np.mean(echo[talk] ** 2))   # éŸ³æ¨
 save("mic48.wav", speech + echo + 1e-4 * rng.standard_normal(n))
 save("ref48.wav", ref)
 save("voice48.wav", speech)
+save("other48.wav", np.tile(room(load("other.wav")) * 0.3, 3))
