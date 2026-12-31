@@ -149,6 +149,7 @@ struct MainWindow: View {
                     .padding(12)
                 switch model.tab {
                 case .live: Live(model: model)
+                case .voice: Voice(model: model)
                 case .listen: Listen(model: model)
                 case .settings: Preferences(model: model)
                 }
@@ -183,6 +184,62 @@ struct Live: View {
             }
             .padding(24)
         }
+    }
+}
+
+struct Voice: View {
+    @Bindable var model: AppModel
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Stage(title: model.recordingSample?.name ?? "讓它認得你") {
+                if let sample = model.recordingSample {
+                    Text(sample.prompt)
+                        .font(.title3)
+                        .lineSpacing(6)
+                        .foregroundStyle(Color.voice)
+                        .frame(maxHeight: .infinity, alignment: .topLeading)
+                    TimelineView(.periodic(from: .now, by: 0.1)) { _ in
+                        ProgressView(value: model.canceller?.sampler.progress ?? 0).tint(.removed)
+                    }
+                } else {
+                    Wave(model: model)
+                }
+            }
+            VStack(spacing: 0) {
+                ForEach(Sample.allCases) { sample in
+                    row(sample)
+                    if sample != Sample.allCases.last { Divider() }
+                }
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 8)
+        }
+        .onDisappear {
+            model.stopPlaying()
+            model.cancelSample()
+        }
+    }
+
+    private func row(_ sample: Sample) -> some View {
+        let isDone = model.samples.contains(sample), isRecording = model.recordingSample == sample
+        return HStack(spacing: 12) {
+            Image(systemName: isDone ? "checkmark.circle.fill" : "circle")
+                .font(.title3)
+                .foregroundStyle(isDone ? Color.green : Color.secondary)
+                .accessibilityLabel(isDone ? "已錄" : "未錄")
+            Text(sample.name).font(.title3)
+            Spacer()
+            if isDone, !isRecording {
+                Button { model.play(sample) } label: { Image(systemName: model.playingSample == sample ? "stop.fill" : "play.fill") }
+                    .accessibilityLabel(model.playingSample == sample ? "停止播放\(sample.name)" : "播放\(sample.name)")
+            }
+            Button(isRecording ? "取消" : isDone ? "重錄" : "錄 \(sample.seconds) 秒") {
+                if isRecording { model.cancelSample() } else { model.record(sample) }
+            }
+            .disabled(!model.isRunning || (model.recordingSample != nil && !isRecording))
+        }
+        .frame(height: 56)
     }
 }
 
@@ -248,6 +305,15 @@ struct Preferences: View {
             Section {
                 MicrophonePicker(model: model)
                 Toggle("登入時啟動", isOn: $model.launchAtLogin)
+            }
+            Section {
+                LabeledContent("聲音樣本") {
+                    Button("全部刪除", role: .destructive) { model.isDeletingSamples = true }
+                        .disabled(model.samples.isEmpty)
+                        .confirmationDialog("刪除所有聲音樣本？", isPresented: $model.isDeletingSamples) {
+                            Button("刪除", role: .destructive, action: model.deleteSamples)
+                        }
+                }
             }
             Section {
                 LabeledContent("麥克風權限") { Button("系統設定") { model.open(.microphone) } }

@@ -30,45 +30,74 @@ func load(_ name: String) throws -> [Float] {
     return Array(UnsafeBufferPointer(start: buffer.floatChannelData![0], count: Int(buffer.frameLength)))
 }
 
-/// 送進整條路徑（48 kHz 進、48 kHz 出），回傳輸出。
-func run(_ canceller: Canceller, _ mic: [Float], _ ref: [Float]) -> [Float] {
-    let micUp = LowPass(step: 1), refUp = LowPass(step: 1)
-    var output = [Float](), a = [Float](repeating: 0, count: block), b = a
-    output.reserveCapacity(mic.count * 3)
-    for start in stride(from: 0, to: mic.count - hop + 1, by: hop) {
-        var x = [Float](repeating: 0, count: block), y = x
-        for i in 0..<hop { x[i * 3] = mic[start + i] * 3; y[i * 3] = ref[start + i] * 3 }
-        micUp.run(x, into: &a)
-        refUp.run(y, into: &b)
-        for i in 0..<block { output.append(canceller.exchange(mic: a[i], ref: b[i])) }
-    }
-    return output
+/// 送進整條路徑，回傳輸出。
+func run(_ canceller: Canceller, _ mic: ArraySlice<Float>, _ ref: ArraySlice<Float>) -> [Float] {
+    zip(mic, ref).map { canceller.exchange(mic: $0, ref: $1) }
 }
 
 func decibels(_ x: ArraySlice<Float>) -> Float { 20 * log10(vDSP.rootMeanSquare(x) + 1e-9) }
 
+/// 只看 8 kHz 以上。
+func treble(_ x: ArraySlice<Float>) -> Float {
+    let x = Array(x), edge = Array(vDSP.convolve(x, withKernel: LowPass.taps))
+    let delay = LowPass.taps.count / 2
+    return decibels(zip(x[delay...], edge).map { $0 - $1 }[...])
+}
+
+let second = Take.rate, delay = 2 * block + LowPass.taps.count - 1
 let canceller = try Canceller(masked: "models/localvqe-v1.4-aec-200K-f32.gguf", linear: "models/localvqe-v1.4-aec-2.7K-f32.gguf")
-let mic = try load("mic"), ref = try load("ref")
-let musicOnly = 3 * 48000..<8 * 48000
+let mic = try load("mic48"), ref = try load("ref48"), voice = try load("voice48")
+let musicOnly = 3 * second..<8 * second
+
+// 電腦沒有聲音時，輸出必須等於延遲後的麥克風，包含高頻與房間感
+let silence = [Float](repeating: 0, count: voice.count), room = voice.map { $0 + Float.random(in: -0.001...0.001) }
+for slider in [0, AppModel.defaultStrength, 1] {
+    canceller.reset()
+    canceller.strength = AppModel.maskAmount(slider)
+    let output = run(canceller, room[...], silence[...])
+    let talk = 9 * second..<12 * second
+    let error = zip(output[talk], room[(talk.lowerBound - delay)..<(talk.upperBound - delay)]).map { $0 - $1 }
+    let difference = decibels(error[...]) - decibels(room[talk])
+    print(String(format: "力道 %.2f：沒放音樂時，和原音的差異 %.1f dB", slider, difference))
+    expect(difference < -20, "沒放音樂時聲音被改變了")
+}
+
 var previous: Float = 0
 for slider in [0, AppModel.defaultStrength, 1] {
     canceller.reset()
     canceller.strength = AppModel.maskAmount(slider)
-    let output = run(canceller, mic, ref)
-    let change = decibels(output[musicOnly]) - decibels(mic[3 * 16000..<8 * 16000])
-    print(String(format: "力道 %.2f：只有音樂時 %.1f dB", slider, change))
+    let output = run(canceller, mic[...], ref[...])
+    let change = decibels(output[musicOnly]) - decibels(mic[musicOnly])
+    print(String(format: "力道 %.2f：只有音樂時 %.1f dB，其中高頻 %.1f dB", slider, change, treble(output[musicOnly]) - treble(mic[musicOnly])))
     expect(change < previous - 2, "力道 \(slider) 沒有比較乾淨")
     previous = change
 }
+// 電腦幾乎沒聲音時先說話，之後音樂才開始：輸出不能突然比麥克風大聲
+let talkOnly = voice[(8 * second)..<(16 * second)], start = 2 * talkOnly.count
+let lateMic = Array(talkOnly + talkOnly + mic[..<(8 * second)])
+let lateRef = (0..<start).map { _ in Float.random(in: -1e-6...1e-6) } + ref[..<(8 * second)]
+for slider in [0, AppModel.defaultStrength, 1] {
+    canceller.reset()
+    canceller.strength = AppModel.maskAmount(slider)
+    let output = run(canceller, lateMic[...], lateRef[...])
+    let excess = stride(from: start, to: output.count - second / 2 - delay, by: second / 2).map {
+        decibels(output[($0 + delay)..<($0 + delay + second / 2)]) - decibels(lateMic[$0..<($0 + second / 2)])
+    }.max()!
+    let settled = (start + 2 * second)..<(start + 7 * second)
+    let change = decibels(output[settled]) - decibels(lateMic[settled])
+    print(String(format: "力道 %.2f：音樂晚開始時，最多比麥克風大 %.1f dB，2 秒後音樂 %.1f dB", slider, excess, change))
+    expect(change < -10, "音樂晚開始時沒有恢復消除")
+    expect(excess < 1, "音樂開始時爆音")
+}
 canceller.mode = .raw
-let raw = run(canceller, Array(mic[0..<16000]), Array(ref[0..<16000]))
-let rawChange = decibels(raw[24000..<47000]) - decibels(mic[8000..<16000])
+let raw = run(canceller, mic[..<second], ref[..<second])
+let rawChange = decibels(raw[(second / 2)...]) - decibels(mic[(second / 2)..<second])
 expect(abs(rawChange) < 1, "原音直送改變了音量：\(rawChange) dB")
 canceller.mode = .silent
-expect(run(canceller, Array(mic[0..<16000]), Array(ref[0..<16000])).suffix(4800).allSatisfy { $0 == 0 }, "靜音時還有聲音")
+expect(run(canceller, mic[..<second], ref[..<second]).suffix(4800).allSatisfy { $0 == 0 }, "靜音時還有聲音")
 canceller.mode = .clean
 canceller.strength = AppModel.maskAmount(AppModel.defaultStrength)
-_ = run(canceller, Array(mic[(5 * 16000)..<(13 * 16000)]), Array(ref[(5 * 16000)..<(13 * 16000)]))
+_ = run(canceller, mic[(5 * second)..<(13 * second)], ref[(5 * second)..<(13 * second)])
 
 @MainActor func shoot(_ name: String, dark: Bool = false, _ view: some View) {
     let window = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
@@ -85,12 +114,12 @@ _ = run(canceller, Array(mic[(5 * 16000)..<(13 * 16000)]), Array(ref[(5 * 16000)
 MainActor.assumeIsolated {
     NSApplication.shared.setActivationPolicy(.prohibited)
     canceller.take.start()
-    _ = run(canceller, Array(mic[(4 * 16000)..<(15 * 16000)]), Array(ref[(4 * 16000)..<(15 * 16000)]))
+    _ = run(canceller, mic[(4 * second)..<(15 * second)], ref[(4 * second)..<(15 * second)])
     expect(!canceller.take.isRecording, "10 秒錄音沒有錄滿")
     func similarity(_ lag: Int) -> Float {
-        (5 * 16000..<9 * 16000).reduce(0) { $0 + canceller.take.masked[$1] * canceller.take.linear[$1 + lag] }
+        stride(from: 5 * second, to: 9 * second, by: 3).reduce(0) { $0 + canceller.take.masked[$1] * canceller.take.linear[$1 + lag] }
     }
-    let best = stride(from: -512, through: 512, by: 32).max { similarity($0) < similarity($1) }!
+    let best = stride(from: -2 * block, through: 2 * block, by: 96).max { similarity($0) < similarity($1) }!
     expect(best == 0, "兩路混合前差了 \(best) 個取樣")
     let store = UserDefaults(suiteName: "voice-only-test")!
     store.removePersistentDomain(forName: "voice-only-test")
@@ -117,6 +146,11 @@ MainActor.assumeIsolated {
     shoot("listen", MainWindow(model: model))
     model.pose(.running, canceller: canceller, take: true, playing: .after)
     shoot("listen-ready", MainWindow(model: model))
+    model.pose(.running, canceller: canceller, samples: [.voice])
+    model.tab = .voice
+    shoot("voice", MainWindow(model: model))
+    model.pose(.running, canceller: canceller, samples: [.voice], recordingSample: .voice)
+    shoot("voice-recording", dark: true, MainWindow(model: model))
     model.tab = .settings
     shoot("settings", dark: true, MainWindow(model: model))
     for symbol in ["waveform", "waveform.slash", "exclamationmark.triangle", "record.circle"] {

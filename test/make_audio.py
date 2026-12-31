@@ -4,7 +4,7 @@ from pathlib import Path
 
 import numpy as np
 
-DATA, SR = Path(__file__).parent / "data", 16000
+DATA, SR = Path(__file__).parent / "data", 48000
 rng = np.random.default_rng(0)
 
 def load(name):
@@ -46,5 +46,6 @@ for i in range(SR, n - len(far), len(far) + SR):
 ref *= 0.8 / np.abs(ref).max()
 echo, talk = room(ref), slice(quiet, quiet + len(near))
 echo *= np.sqrt(np.mean(speech[talk] ** 2) / np.mean(echo[talk] ** 2))   # 音樂和人聲一樣大聲
-save("mic.wav", speech + echo + 1e-4 * rng.standard_normal(n))
-save("ref.wav", ref)
+save("mic48.wav", speech + echo + 1e-4 * rng.standard_normal(n))
+save("ref48.wav", ref)
+save("voice48.wav", speech)

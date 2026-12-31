@@ -24,7 +24,7 @@ cat > $app/Info.plist <<'PLIST'
 <key>CFBundleExecutable</key><string>voice-only</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
-<key>CFBundleShortVersionString</key><string>2.0</string>
+<key>CFBundleShortVersionString</key><string>2.3</string>
 <key>LSMinimumSystemVersion</key><string>14.4</string>
 <key>LSUIElement</key><true/>
 <key>NSMicrophoneUsageDescription</key><string>收你的聲音，去掉喇叭聲後交給 Discord。聲音只在這台 Mac 上處理。</string>

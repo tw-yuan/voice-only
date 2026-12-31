@@ -4,7 +4,7 @@ import ServiceManagement
 
 @MainActor @Observable
 final class AppModel {
-    enum Tab: String, CaseIterable { case live = "即時", listen = "試聽", settings = "設定" }
+    enum Tab: String, CaseIterable { case live = "即時", voice = "我的聲音", listen = "試聽", settings = "設定" }
     enum Phase: Equatable { case starting, noPermission, noBlackHole, failed(String), running }
     enum SystemAudio { case unknown, testing, heard, blocked }
     enum Playing { case before, after }
@@ -33,10 +33,15 @@ final class AppModel {
     private(set) var isRecording = false
     private(set) var hasTake = false
     private(set) var playing: Playing?
+    private(set) var recordingSample: Sample?
+    private(set) var playingSample: Sample?
+    private(set) var samples = Set(Sample.allCases.filter(\.exists))
+    var isDeletingSamples = false
 
     private(set) var canceller: Canceller?
     private var route: Route?
     private var player: Player?
+    private var samplePlayer: AVAudioPlayer?
     /// 目前實際使用的麥克風。
     private var activeMicrophone = ""
     private var ticks = 0
@@ -97,7 +102,9 @@ final class AppModel {
     func start() {
         stopPlaying()
         canceller?.take.cancel()
+        canceller?.sampler.cancel()
         isRecording = false
+        recordingSample = nil
         route = nil
         lastHop = -1
         stalls = 0
@@ -122,7 +129,7 @@ final class AppModel {
 
     private static func model(_ name: String) -> String { Bundle.main.path(forResource: name, ofType: "gguf") ?? "" }
 
-    private func applyMode() { canceller?.mode = playing != nil ? .silent : enabled ? .clean : .raw }
+    private func applyMode() { canceller?.mode = playing != nil || playingSample != nil ? .silent : enabled ? .clean : .raw }
 
     /// 每秒檢查一次；音訊停住（睡眠喚醒、裝置變更）就重新啟動。
     private func tick() {
@@ -137,6 +144,8 @@ final class AppModel {
         // 麥克風拔掉時，Core Audio 會改拿 BlackHole 當輸入而不報錯，所以要自己比對
         if (try? wantedMicrophone()) != activeMicrophone { return start() }
         if let player, !player.isRunning { stopPlaying() }
+        if let samplePlayer, !samplePlayer.isPlaying { stopPlaying() }
+        if let sample = recordingSample, !canceller.sampler.isRecording { finish(sample) }
         isHearingComputer = canceller.refPeak > 0.0005
         if canceller.refPeak > 0 { systemAudio = .heard }
         canceller.refPeak = 0
@@ -190,7 +199,47 @@ final class AppModel {
     func stopPlaying() {
         player = nil
         playing = nil
+        samplePlayer = nil
+        playingSample = nil
         applyMode()
+    }
+
+    // MARK: 聲音樣本
+
+    func record(_ sample: Sample) {
+        stopPlaying()
+        recordingSample = sample
+        canceller?.sampler.start(seconds: sample.seconds)
+    }
+
+    func cancelSample() {
+        canceller?.sampler.cancel()
+        recordingSample = nil
+    }
+
+    private func finish(_ sample: Sample) {
+        recordingSample = nil
+        do {
+            try canceller?.sampler.save(sample)
+            samples.insert(sample)
+        } catch {
+            NSLog("儲存聲音樣本失敗：%@", error.localizedDescription)
+        }
+    }
+
+    func play(_ sample: Sample) {
+        let wasPlaying = playingSample == sample
+        stopPlaying()
+        guard !wasPlaying, let player = try? AVAudioPlayer(contentsOf: sample.file), player.play() else { return }
+        samplePlayer = player
+        playingSample = sample
+        applyMode()
+    }
+
+    func deleteSamples() {
+        stopPlaying()
+        try? FileManager.default.removeItem(at: Sample.folder)
+        samples = Set(Sample.allCases.filter(\.exists))
     }
 
     // MARK: 系統
@@ -229,7 +278,7 @@ final class Player {
 
     init(take: Take, canceller: Canceller) throws {
         var position = 0
-        let format = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
+        let format = AVAudioFormat(standardFormatWithSampleRate: Double(Take.rate), channels: 1)!
         let source = AVAudioSourceNode(format: format) { [choice] _, _, frames, output in
             let data = UnsafeMutableAudioBufferListPointer(output)[0].mData!.assumingMemoryBound(to: Float.self)
             let amount = canceller.strength
@@ -252,7 +301,10 @@ final class Player {
 extension AppModel {
     /// 測試時產生指定狀態的畫面。
     func pose(_ phase: Phase, canceller: Canceller?, hearing: Bool = false, discord: Bool = false,
-              recording: Bool = false, take: Bool = false, playing: Playing? = nil) {
+              recording: Bool = false, take: Bool = false, playing: Playing? = nil,
+              samples: Set<Sample> = [], recordingSample: Sample? = nil) {
+        self.samples = samples
+        self.recordingSample = recordingSample
         self.phase = phase
         self.canceller = canceller
         self.playing = playing
